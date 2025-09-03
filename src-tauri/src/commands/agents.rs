@@ -175,7 +175,7 @@ pub async fn read_session_jsonl(session_id: &str, project_path: &str) -> Result<
         .join("projects");
 
     // Encode project path to match Claude Code's directory naming
-    let encoded_project = project_path.replace('/', "-");
+    let encoded_project = super::claude::encode_project_path(project_path);
     let project_dir = claude_dir.join(&encoded_project);
     let session_file = project_dir.join(format!("{}.jsonl", session_id));
 
@@ -1656,7 +1656,7 @@ pub async fn stream_session_output(
             None => return,
         };
 
-        let encoded_project = project_path.replace('/', "-");
+        let encoded_project = super::claude::encode_project_path(&project_path);
         let project_dir = claude_dir.join(&encoded_project);
         let session_file = project_dir.join(format!("{}.jsonl", session_id));
 

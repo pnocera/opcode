@@ -173,6 +173,16 @@ fn get_project_path_from_sessions(project_dir: &PathBuf) -> Result<String, Strin
     Err("Could not determine project path from session files".to_string())
 }
 
+/// Encodes a project path to a valid directory name for Claude
+/// Handles both Windows and Unix-style paths
+pub fn encode_project_path(path: &str) -> String {
+    // Replace both forward and backslashes with hyphens
+    // Also handle Windows drive letters (C:\ becomes C--)
+    path.replace('/', "-")
+        .replace('\\', "-")
+        .replace(':', "")
+}
+
 /// Decodes a project directory name back to its original path
 /// The directory names in ~/.claude/projects are encoded paths
 /// DEPRECATED: Use get_project_path_from_sessions instead when possible
@@ -180,7 +190,16 @@ fn decode_project_path(encoded: &str) -> String {
     // This is a fallback - the encoding isn't reversible when paths contain hyphens
     // For example: -Users-mufeedvh-dev-jsonl-viewer could be /Users/mufeedvh/dev/jsonl-viewer
     // or /Users/mufeedvh/dev/jsonl/viewer
-    encoded.replace('-', "/")
+    #[cfg(target_os = "windows")]
+    {
+        // On Windows, we might have paths like C--Users-name-project
+        // But this is still not perfectly reversible
+        encoded.replace('-', "\\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        encoded.replace('-', "/")
+    }
 }
 
 /// Extracts the first valid user message from a JSONL file
@@ -422,7 +441,7 @@ pub async fn create_project(path: String) -> Result<Project, String> {
     log::info!("Creating project for path: {}", path);
     
     // Encode the path to create a project ID
-    let project_id = path.replace('/', "-");
+    let project_id = encode_project_path(&path);
     
     // Get claude directory
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;

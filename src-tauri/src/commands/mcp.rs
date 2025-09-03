@@ -476,15 +476,21 @@ pub async fn mcp_add_from_claude_desktop(
             .join("Application Support")
             .join("Claude")
             .join("claude_desktop_config.json")
+    } else if cfg!(target_os = "windows") {
+        // On Windows, Claude Desktop config is in %APPDATA%\Claude
+        dirs::config_dir()
+            .ok_or_else(|| "Could not find config directory".to_string())?
+            .join("Claude")
+            .join("claude_desktop_config.json")
     } else if cfg!(target_os = "linux") {
-        // For WSL/Linux, check common locations
+        // For Linux, check common locations
         dirs::config_dir()
             .ok_or_else(|| "Could not find config directory".to_string())?
             .join("Claude")
             .join("claude_desktop_config.json")
     } else {
         return Err(
-            "Import from Claude Desktop is only supported on macOS and Linux/WSL".to_string(),
+            "Import from Claude Desktop is not supported on this platform".to_string(),
         );
     };
 

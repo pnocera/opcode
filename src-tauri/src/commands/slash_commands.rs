@@ -136,7 +136,7 @@ fn load_command_from_file(
     };
     
     // Generate unique ID
-    let id = format!("{}-{}", scope, file_path.to_string_lossy().replace('/', "-"));
+    let id = format!("{}-{}", scope, file_path.to_string_lossy().replace('/', "-").replace('\\', "-"));
     
     // Check for special content
     let has_bash_commands = body.contains("!`");

@@ -146,13 +146,22 @@ fn source_preference(installation: &ClaudeInstallation) -> u8 {
 fn discover_system_installations() -> Vec<ClaudeInstallation> {
     let mut installations = Vec::new();
 
-    // 1. Try 'which' command first (now works in production)
+    // 1. Try 'which' or 'where' command first (now works in production)
     if let Some(installation) = try_which_command() {
         installations.push(installation);
     }
 
-    // 2. Check NVM paths
-    installations.extend(find_nvm_installations());
+    // 2. Platform-specific installations
+    #[cfg(target_os = "windows")]
+    {
+        installations.extend(find_windows_installations());
+    }
+    
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Check NVM paths on non-Windows platforms
+        installations.extend(find_nvm_installations());
+    }
 
     // 3. Check standard paths
     installations.extend(find_standard_installations());
@@ -164,48 +173,245 @@ fn discover_system_installations() -> Vec<ClaudeInstallation> {
     installations
 }
 
-/// Try using the 'which' command to find Claude
+/// Try using the 'which' or 'where' command to find Claude
 fn try_which_command() -> Option<ClaudeInstallation> {
-    debug!("Trying 'which claude' to find binary...");
+    let (cmd, args) = if cfg!(target_os = "windows") {
+        ("where", vec!["claude.cmd", "claude"])
+    } else {
+        ("which", vec!["claude"])
+    };
+    
+    debug!("Trying '{}' to find claude binary...", cmd);
 
-    match Command::new("which").arg("claude").output() {
-        Ok(output) if output.status.success() => {
-            let output_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    for arg in args {
+        match Command::new(cmd).arg(arg).output() {
+            Ok(output) if output.status.success() => {
+                let output_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-            if output_str.is_empty() {
-                return None;
+                if output_str.is_empty() {
+                    continue;
+                }
+
+                // On Windows, 'where' can return multiple paths, one per line
+                let paths: Vec<&str> = if cfg!(target_os = "windows") {
+                    output_str.lines().collect()
+                } else {
+                    vec![output_str.as_str()]
+                };
+
+                for path_str in paths {
+                    // Parse aliased output: "claude: aliased to /path/to/claude"
+                    let path = if path_str.starts_with("claude:") && path_str.contains("aliased to") {
+                        path_str
+                            .split("aliased to")
+                            .nth(1)
+                            .map(|s| s.trim().to_string())
+                    } else {
+                        Some(path_str.to_string())
+                    };
+
+                    if let Some(path) = path {
+                        debug!("'{}' found claude at: {}", cmd, path);
+
+                        // Verify the path exists
+                        if !PathBuf::from(&path).exists() {
+                            warn!("Path from '{}' does not exist: {}", cmd, path);
+                            continue;
+                        }
+
+                        // Get version
+                        let version = get_claude_version(&path).ok().flatten();
+
+                        return Some(ClaudeInstallation {
+                            path,
+                            version,
+                            source: cmd.to_string(),
+                            installation_type: InstallationType::System,
+                        });
+                    }
+                }
             }
+            _ => continue,
+        }
+    }
+    
+    None
+}
 
-            // Parse aliased output: "claude: aliased to /path/to/claude"
-            let path = if output_str.starts_with("claude:") && output_str.contains("aliased to") {
-                output_str
-                    .split("aliased to")
-                    .nth(1)
-                    .map(|s| s.trim().to_string())
-            } else {
-                Some(output_str)
-            }?;
-
-            debug!("'which' found claude at: {}", path);
-
-            // Verify the path exists
-            if !PathBuf::from(&path).exists() {
-                warn!("Path from 'which' does not exist: {}", path);
-                return None;
+/// Find the npm prefix directory on Windows
+#[cfg(target_os = "windows")]
+fn find_windows_npm_prefix() -> Option<String> {
+    debug!("Finding Windows npm prefix directory...");
+    
+    // Try to get npm prefix from npm config
+    if let Ok(output) = Command::new("npm").arg("config").arg("get").arg("prefix").output() {
+        if output.status.success() {
+            let prefix = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !prefix.is_empty() && prefix != "undefined" {
+                debug!("Found npm prefix from config: {}", prefix);
+                return Some(prefix);
             }
+        }
+    }
+    
+    // Check user's .npmrc file
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let npmrc_path = PathBuf::from(&home).join(".npmrc");
+        if npmrc_path.exists() {
+            if let Ok(contents) = std::fs::read_to_string(&npmrc_path) {
+                for line in contents.lines() {
+                    if line.starts_with("prefix=") {
+                        let prefix = line.trim_start_matches("prefix=").trim();
+                        debug!("Found npm prefix in .npmrc: {}", prefix);
+                        return Some(prefix.to_string());
+                    }
+                }
+            }
+        }
+    }
+    
+    // Fall back to default location
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let default_prefix = PathBuf::from(&appdata).join("npm");
+        if default_prefix.exists() {
+            debug!("Using default npm prefix: {:?}", default_prefix);
+            return Some(default_prefix.to_string_lossy().to_string());
+        }
+    }
+    
+    None
+}
 
+/// Find Claude installations in Windows-specific locations
+#[cfg(target_os = "windows")]
+fn find_windows_installations() -> Vec<ClaudeInstallation> {
+    let mut installations = Vec::new();
+    
+    debug!("Searching for Windows Claude installations...");
+    
+    // Get npm prefix and check for claude.cmd
+    if let Some(npm_prefix) = find_windows_npm_prefix() {
+        let claude_cmd_path = PathBuf::from(&npm_prefix).join("claude.cmd");
+        let claude_path = PathBuf::from(&npm_prefix).join("claude");
+        
+        // Check for claude.cmd first (more common on Windows)
+        if claude_cmd_path.exists() && claude_cmd_path.is_file() {
+            let path_str = claude_cmd_path.to_string_lossy().to_string();
+            debug!("Found claude.cmd at npm prefix: {}", path_str);
+            
+            // Get version
+            let version = get_claude_version(&path_str).ok().flatten();
+            
+            installations.push(ClaudeInstallation {
+                path: path_str,
+                version,
+                source: "npm-windows".to_string(),
+                installation_type: InstallationType::System,
+            });
+        } else if claude_path.exists() && claude_path.is_file() {
+            let path_str = claude_path.to_string_lossy().to_string();
+            debug!("Found claude at npm prefix: {}", path_str);
+            
+            // Get version
+            let version = get_claude_version(&path_str).ok().flatten();
+            
+            installations.push(ClaudeInstallation {
+                path: path_str,
+                version,
+                source: "npm-windows".to_string(),
+                installation_type: InstallationType::System,
+            });
+        }
+    }
+    
+    // Check additional Windows locations
+    let mut paths_to_check: Vec<(String, String)> = vec![];
+    
+    // Check APPDATA npm location
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        paths_to_check.extend(vec![
+            (format!(r"{}\npm\claude.cmd", appdata), "appdata-npm".to_string()),
+            (format!(r"{}\npm\claude", appdata), "appdata-npm".to_string()),
+        ]);
+    }
+    
+    // Check LOCALAPPDATA npm location
+    if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+        paths_to_check.extend(vec![
+            (format!(r"{}\npm\claude.cmd", localappdata), "localappdata-npm".to_string()),
+            (format!(r"{}\npm\claude", localappdata), "localappdata-npm".to_string()),
+        ]);
+    }
+    
+    // Check Program Files Node.js location
+    if let Ok(programfiles) = std::env::var("PROGRAMFILES") {
+        paths_to_check.extend(vec![
+            (format!(r"{}\nodejs\claude.cmd", programfiles), "nodejs".to_string()),
+            (format!(r"{}\nodejs\claude", programfiles), "nodejs".to_string()),
+        ]);
+    }
+    
+    // Check common custom npm prefix locations
+    for drive in ['C', 'D', 'E', 'F'] {
+        paths_to_check.extend(vec![
+            (format!(r"{}:\npm\claude.cmd", drive), "custom-npm".to_string()),
+            (format!(r"{}:\npm\claude", drive), "custom-npm".to_string()),
+        ]);
+    }
+    
+    // Check user home directory locations
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        paths_to_check.extend(vec![
+            (format!(r"{}\claude.cmd", userprofile), "userprofile".to_string()),
+            (format!(r"{}\.npm-global\bin\claude.cmd", userprofile), "npm-global".to_string()),
+            (format!(r"{}\.npm-global\bin\claude", userprofile), "npm-global".to_string()),
+            (format!(r"{}\.yarn\bin\claude.cmd", userprofile), "yarn".to_string()),
+            (format!(r"{}\.yarn\bin\claude", userprofile), "yarn".to_string()),
+            (format!(r"{}\.bun\bin\claude.cmd", userprofile), "bun".to_string()),
+            (format!(r"{}\.bun\bin\claude", userprofile), "bun".to_string()),
+        ]);
+    }
+    
+    // Check each path
+    for (path, source) in paths_to_check {
+        let path_buf = PathBuf::from(&path);
+        if path_buf.exists() && path_buf.is_file() {
+            debug!("Found claude at Windows path: {} ({})", path, source);
+            
             // Get version
             let version = get_claude_version(&path).ok().flatten();
-
-            Some(ClaudeInstallation {
+            
+            installations.push(ClaudeInstallation {
                 path,
                 version,
-                source: "which".to_string(),
+                source,
                 installation_type: InstallationType::System,
-            })
+            });
         }
-        _ => None,
     }
+    
+    // Also check if claude is available in PATH (without full path)
+    for cmd_name in ["claude.cmd", "claude"] {
+        if let Ok(output) = Command::new(cmd_name).arg("--version").output() {
+            if output.status.success() {
+                debug!("{} is available in PATH", cmd_name);
+                let version = extract_version_from_output(&output.stdout);
+                
+                installations.push(ClaudeInstallation {
+                    path: cmd_name.to_string(),
+                    version,
+                    source: "PATH".to_string(),
+                    installation_type: InstallationType::System,
+                });
+            }
+        }
+    }
+    
+    // Remove duplicates by path
+    let mut unique_paths = std::collections::HashSet::new();
+    installations.retain(|install| unique_paths.insert(install.path.clone()));
+    
+    installations
 }
 
 /// Find Claude installations in NVM directories
@@ -254,18 +460,25 @@ fn find_standard_installations() -> Vec<ClaudeInstallation> {
     let mut installations = Vec::new();
 
     // Common installation paths for claude
-    let mut paths_to_check: Vec<(String, String)> = vec![
-        ("/usr/local/bin/claude".to_string(), "system".to_string()),
-        (
-            "/opt/homebrew/bin/claude".to_string(),
-            "homebrew".to_string(),
-        ),
-        ("/usr/bin/claude".to_string(), "system".to_string()),
-        ("/bin/claude".to_string(), "system".to_string()),
-    ];
+    let mut paths_to_check: Vec<(String, String)> = vec![];
+    
+    // Unix-specific paths
+    #[cfg(not(target_os = "windows"))]
+    {
+        paths_to_check.extend(vec![
+            ("/usr/local/bin/claude".to_string(), "system".to_string()),
+            (
+                "/opt/homebrew/bin/claude".to_string(),
+                "homebrew".to_string(),
+            ),
+            ("/usr/bin/claude".to_string(), "system".to_string()),
+            ("/bin/claude".to_string(), "system".to_string()),
+        ]);
+    }
 
     // Also check user-specific paths
-    if let Ok(home) = std::env::var("HOME") {
+    let home_var = if cfg!(target_os = "windows") { "USERPROFILE" } else { "HOME" };
+    if let Ok(home) = std::env::var(home_var) {
         paths_to_check.extend(vec![
             (
                 format!("{}/.claude/local/claude", home),
@@ -469,6 +682,18 @@ pub fn create_command_with_env(program: &str) -> Command {
             || key == "NVM_BIN"
             || key == "HOMEBREW_PREFIX"
             || key == "HOMEBREW_CELLAR"
+            // Windows-specific environment variables
+            || key == "USERPROFILE"
+            || key == "APPDATA"
+            || key == "LOCALAPPDATA"
+            || key == "PROGRAMFILES"
+            || key == "PROGRAMFILES(X86)"
+            || key == "COMMONPROGRAMFILES"
+            || key == "SYSTEMROOT"
+            || key == "WINDIR"
+            || key == "TEMP"
+            || key == "TMP"
+            || key == "COMSPEC"
             // Add proxy environment variables (only uppercase)
             || key == "HTTP_PROXY"
             || key == "HTTPS_PROXY"
